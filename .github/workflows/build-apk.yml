@@ -72,7 +72,7 @@ jobs:
           test -f www/native/android/MainActivity.java
           test -f www/native/android/open-with-filter.xml
           test -f www/js/features/library-screen.js
-          for f in MuReaderActivity MuPdfView MuAnnot MuAnnotStore MuInk MuSnap MuDock MuEraser MuMultiActivity; do
+          for f in MuReaderActivity MuPdfView MuAnnot MuAnnotStore MuInk MuSnap MuDock MuEraser; do
             test -f www/native/android/$f.java || { echo "::error::$f.java missing - the native reader is required"; exit 1; }
           done
 
@@ -195,46 +195,48 @@ jobs:
 
       - name: MuPDF native reader (dependency + activity)
         run: |
-          META=$(curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors https://maven.ghostscript.com/com/artifex/mupdf/fitz/maven-metadata.xml || true)
-          VER=$(echo "$META" | grep -o '<version>1\.24\.[0-9]*</version>' | sed 's/<[^>]*>//g' | sort -V | tail -1)
-          if [ -z "$VER" ]; then VER=1.24.10; fi
-          echo "Using MuPDF fitz $VER"
-          echo "$VER" > mupdf-version.txt
           mkdir -p android/app/libs
-          AAR=android/app/libs/fitz-$VER.aar
-          for i in 1 2 3 4; do
-            if curl -fsSL --retry 6 --retry-delay 8 --retry-all-errors --connect-timeout 40 --max-time 420 -o "$AAR" "https://maven.ghostscript.com/com/artifex/mupdf/fitz/$VER/fitz-$VER.aar" && unzip -tq "$AAR" >/dev/null 2>&1; then
-              echo "MuPDF AAR downloaded: $(ls -la "$AAR")"; break
+          REPO_AAR=$(ls vendor-libs/fitz-*.aar 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$REPO_AAR" ] && unzip -tq "$REPO_AAR" >/dev/null 2>&1; then
+            VER=$(basename "$REPO_AAR" .aar | sed 's/^fitz-//')
+            cp "$REPO_AAR" android/app/libs/
+            echo "Using the MuPDF AAR saved in the repo: $REPO_AAR"
+          else
+            META=$(curl -fsSL --retry 2 --retry-delay 3 --retry-all-errors --connect-timeout 20 --max-time 40 https://maven.ghostscript.com/com/artifex/mupdf/fitz/maven-metadata.xml || true)
+            VER=$(echo "$META" | grep -o '<version>1\.24\.[0-9]*</version>' | sed 's/<[^>]*>//g' | sort -V | tail -1)
+            if [ -z "$VER" ]; then VER=1.24.10; fi
+            echo "Downloading MuPDF fitz $VER"
+            AAR=android/app/libs/fitz-$VER.aar
+            for i in 1 2 3; do
+              if curl -fsSL --retry 2 --retry-delay 5 --retry-all-errors --connect-timeout 30 --max-time 180 -o "$AAR" "https://maven.ghostscript.com/com/artifex/mupdf/fitz/$VER/fitz-$VER.aar" && unzip -tq "$AAR" >/dev/null 2>&1; then
+                echo "MuPDF AAR downloaded: $(ls -la "$AAR")"; break
+              fi
+              rm -f "$AAR"; echo "MuPDF download attempt $i failed"; sleep 10
+            done
+            if [ ! -f "$AAR" ]; then
+              echo "::error::maven.ghostscript.com is not reachable and no MuPDF AAR is saved in the repo. Open https://maven.ghostscript.com/com/artifex/mupdf/fitz/ in a browser, download fitz-<version>.aar, and upload it to the repo as vendor-libs/fitz-<version>.aar (or just re-run later when the server is back)."
+              exit 1
             fi
-            rm -f "$AAR"; echo "MuPDF download attempt $i failed"; sleep 20
-          done
-          {
-            echo "org.gradle.internal.http.connectionTimeout=180000"
-            echo "org.gradle.internal.http.socketTimeout=180000"
-            echo "org.gradle.internal.repository.max.tentatives=8"
-            echo "org.gradle.internal.repository.initial.backoff=2000"
-          } >> android/gradle.properties
+            # keep a copy in the repo so later builds never depend on that server again
+            mkdir -p vendor-libs
+            cp "$AAR" "vendor-libs/fitz-$VER.aar"
+            git config user.name "github-actions"
+            git config user.email "actions@github.com"
+            git add -f "vendor-libs/fitz-$VER.aar"
+            git commit -m "Save MuPDF fitz $VER AAR (offline build)" || true
+            git pull --rebase --autostash origin "$GITHUB_REF_NAME" || true
+            git push origin "HEAD:$GITHUB_REF_NAME" || echo "::warning::Could not save the MuPDF AAR to the repo (the build continues)."
+          fi
+          echo "$VER" > mupdf-version.txt
           python3 - <<'PY'
-          import re, os
+          import os
           ver = open("mupdf-version.txt").read().strip()
-          r = "android/build.gradle"
-          rs = open(r).read()
-          repo = "maven { url 'https://maven.ghostscript.com/' }"
-          if "maven.ghostscript.com" not in rs:
-              rs = rs.replace("mavenCentral()", "mavenCentral()\n        " + repo)
-              open(r, "w").write(rs)
           p = "android/app/build.gradle"
           s = open(p).read()
-          local = os.path.exists("android/app/libs/fitz-%s.aar" % ver)
-          if local:
-              dep = "implementation(name: 'fitz-%s', ext: 'aar')" % ver
-              if "flatDir" not in s:
-                  s += "\nrepositories {\n    flatDir { dirs 'libs' }\n}\n"
-          else:
-              print("WARNING: using the online MuPDF dependency (download failed)")
-              dep = 'implementation "com.artifex.mupdf:fitz:%s"' % ver
           if "fitz" not in s:
-              s = s.replace("dependencies {", "dependencies {\n    " + dep, 1)
+              s = s.replace("dependencies {", "dependencies {\n    implementation(name: 'fitz-%s', ext: 'aar')" % ver, 1)
+          if "flatDir" not in s:
+              s += "\nrepositories {\n    flatDir { dirs 'libs' }\n}\n"
           open(p, "w").write(s)
           m = "android/app/src/main/AndroidManifest.xml"
           t = open(m).read()
@@ -245,7 +247,6 @@ jobs:
               t = t.replace("</application>", act + "    </application>", 1)
               open(m, "w").write(t)
           PY
-          grep -n "ghostscript" android/build.gradle
           grep -n "fitz\|swiperefresh\|flatDir" android/app/build.gradle
           grep -n "MuReaderActivity" android/app/src/main/AndroidManifest.xml
 
@@ -405,11 +406,11 @@ jobs:
             return $rc
           }
           ok=0
-          for try in 1 2 3; do
+          for try in 1 2; do
             if run_build ../build1.log; then ok=1; break; fi
             if grep -qE "$NET" ../build1.log; then
-              echo "::warning::Network problem while downloading dependencies (try $try of 3) - retrying in 30s."
-              sleep 30
+              echo "::warning::Network problem while downloading dependencies (try $try of 2) - retrying in 20s."
+              sleep 20
             else
               break
             fi
